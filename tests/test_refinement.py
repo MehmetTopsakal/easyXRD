@@ -725,3 +725,64 @@ def test_direct_entry_points_reject_invalid_peak_width(tmp_path, monkeypatch, me
     assert s.gpx.filename.read_bytes() == old_file
     xr.testing.assert_identical(s.ds.drop_dims("refinement_step"), old_ds)
     assert s.ds.refinement_reason.item() == "invalid_peak_width"
+
+
+def lebail_sample(tmp_path, monkeypatch, *, trial, settled, lebail=True):
+    """A stored GoF of 2 that becomes `settled` when nothing new is freed."""
+    s = sample(tmp_path, [phase()], [[0.02]])
+    s.gpx.phases()[0].data["Histograms"] = {"PWDR data.xy": {"LeBail": lebail}}
+    s.gpx.save()
+    runs = []
+
+    def optimizer(project):
+        freed = "settings" in project.data  # set by Project.set_refinement
+        runs.append("trial" if freed else "settle")
+        gof = trial if freed else settled
+        if isinstance(gof, Exception):
+            project.filename.write_text("partial")
+            raise gof
+        project.data["Covariance"]["data"]["Rvals"] = {"Rwp": 10 * gof, "GOF": gof}
+        project.save()
+
+    monkeypatch.setattr(Project, "refine", optimizer)
+    # These projects have no profile to copy into the dataset.
+    refine = s.refine
+    monkeypatch.setattr(s, "refine", lambda **kw: refine(**{
+        **kw, "update_ds": False, "update_ds_phases": False, "update_phases": False,
+        "update_previous_ds": False}))
+    return s, runs
+
+
+def test_lebail_trial_is_compared_with_the_settled_fit(tmp_path, monkeypatch, capsys):
+    s, runs = lebail_sample(tmp_path, monkeypatch, trial=2.2, settled=2.4)
+    s.refine_background(plot=False, min_gof_improvement=1.)
+    assert s.last_refinement_accepted and runs == ["trial", "settle"]
+    saved = json.loads(s.gpx.filename.read_text())["data"]
+    assert saved["Covariance"]["data"]["Rvals"]["GOF"] == 2.2 and "settings" in saved
+    printed = capsys.readouterr().out
+    assert "2.400(-8.33%)" in printed and "settling" in printed
+
+
+@pytest.mark.parametrize("settled,expected", [
+    (2.2, "did not change"),
+    (2.1, "increased by 4.76%, from 2.1 to 2.2 after settling"),
+    (float("nan"), "increased by 10%, from 2 to 2.2;"),
+    (RuntimeError("diverged"), "increased by 10%, from 2 to 2.2;"),
+])
+def test_unhelpful_lebail_trial_restores_the_unsettled_fit(
+        tmp_path, monkeypatch, capsys, settled, expected):
+    s, runs = lebail_sample(tmp_path, monkeypatch, trial=2.2, settled=settled)
+    before = s.gpx.filename.read_bytes()
+    s.refine_background(plot=False, min_gof_improvement=1.)
+    assert not s.last_refinement_accepted and runs == ["trial", "settle"]
+    assert expected in capsys.readouterr().out
+    assert s.gpx["Covariance"]["data"]["Rvals"]["GOF"] == 2.
+    assert s.gpx.filename.read_bytes() == before
+
+
+@pytest.mark.parametrize("lebail,trial", [(False, 2.2), (True, 1.9)])
+def test_no_extra_run_without_lebail_or_when_already_improved(tmp_path, monkeypatch, lebail, trial):
+    s, runs = lebail_sample(tmp_path, monkeypatch, trial=trial, settled=9., lebail=lebail)
+    s.refine_background(plot=False, min_gof_improvement=1.)
+    assert runs == ["trial"]
+    assert s.last_refinement_accepted == (trial < 2)

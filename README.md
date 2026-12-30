@@ -246,8 +246,9 @@ Each factor multiplies `a`, `b`, and `c` relative to the cells at the start of t
 call, preserving angles. Use `phase_ind=0` to scale one phase; `"all"` scales all
 phases by the same factor. Trials start from independent copies of the same
 project. The method retains the lowest finite Rwp that improves the original
-fit and passes the existing Uiso and `min_gof_improvement` checks. Failed trials
-are logged and skipped. If none improves the fit, the original fit is restored.
+fit (settled first for Le Bail fits) and passes the existing Uiso and
+`min_gof_improvement` checks. Failed trials are logged and skipped. If none
+improves the fit, the original fit is restored.
 Only the retained fit is plotted. The existing Rwp history includes every trial
 and its scale in `refinement_label`. Omitting `scale_trials` keeps the ordinary
 single-refinement behavior.
@@ -319,8 +320,16 @@ the quantitative observations used for refinement.
 
 Phase weight fractions are unavailable (`NaN`, `weight_fractions_valid=False`)
 during Le Bail extraction. Switch all phases with `set_LeBail(False)` before
-quantitative phase-fraction refinement. All reported fractions are normalized to
-the modeled crystalline phases; they do not establish an amorphous fraction.
+quantitative phase-fraction refinement.
+
+Le Bail intensities are extracted again in every run, so Rwp and GoF can drift even
+when no parameter is freed. When a Le Bail step appears not to improve the fit,
+easyXRD repeats the previous fit unchanged and compares with that settled GoF
+instead. An accepted step can therefore show a higher Rwp in `rwp_history` than the
+unsettled fit before it.
+
+All reported phase fractions are normalized to the modeled crystalline phases;
+they do not establish an amorphous fraction.
 
 Use `sample.plot(close=True, export_fig_as="pattern.png")` in batch processing.
 `install_gsas2()` keeps GUI dependencies optional; use `gui=True` for the GUI.

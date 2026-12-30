@@ -73,7 +73,9 @@ class RefinementMixin:
 
     Refinement helpers use configurable minimum GoF improvement percentages. Pass
     min_gof_improvement to override the percentage, 0 to accept any strictly
-    positive decrease, or None to disable the improvement check. Setup creates
+    positive decrease, or None to disable the improvement check. Le Bail fits
+    that appear not to improve are compared again with the previous fit after its
+    intensities have settled. Setup creates
     the initial fit and defaults to no improvement check. Negative Uiso
     or negative/nonfinite calculated CW instrument peak widths always
     discard the entire result. Individual profile coefficients may be
@@ -382,14 +384,51 @@ class RefinementMixin:
         # High-level helpers report via logging; returning the diagnostic here
         # would make Jupyter echo it again as the cell result.
 
+    @staticmethod
+    def _uses_lebail(project):
+        return any(
+            histogram.get("LeBail", False)
+            for phase in project.phases()
+            for histogram in phase.data.get("Histograms", {}).values()
+        )
+
+    def _settled_rvals(self, project):
+        """Fit statistics of a Le Bail project refined again without changes.
+
+        Le Bail intensities are extracted anew in every run, so the GoF can drift
+        although no parameter was freed. A trial includes that drift; the stored
+        statistics of the previous fit do not. Works on a copy, but overwrites the
+        GPX file: the caller must save the project it keeps. Returns None when the
+        repeated fit gives no usable statistics.
+        """
+        settled = copy.deepcopy(project)
+        try:
+            with HiddenPrints():
+                settled.refine()
+            rvals = settled["Covariance"]["data"]["Rvals"]
+            if rvals["GOF"] > 0 and np.isfinite([rvals["GOF"], rvals["Rwp"]]).all():
+                return copy.deepcopy(rvals)
+        except Exception:
+            logger.debug("Could not settle the Le Bail fit", exc_info=True)
+        return None
+
     @refinement_transaction
     def _refine_gpx(
-        self, gpx_previous, verbose=False, min_gof_improvement=None, log_label="refine"
+        self,
+        gpx_previous,
+        verbose=False,
+        min_gof_improvement=None,
+        log_label="refine",
+        comparison_gpx=None,
     ):
         """Run GSAS-II and restore invalid or insufficiently improved results.
 
         Returns a rejection message, or None when the result is accepted. This
         check must run before copying results into datasets or CIF structures.
+
+        comparison_gpx is the project before any parameter was freed. gpx_previous
+        cannot serve for settling a Le Bail fit: helpers call refine() after setting
+        their refinement flags, so repeating it would only repeat the trial.
         """
         # Rvals can contain nested dictionaries shared with dataset attributes
         # (e.g. lastShifts). GSAS-II mutates these even before results are copied
@@ -432,6 +471,7 @@ class RefinementMixin:
         invalid_peak_widths = self._invalid_instrument_peak_widths(self.gpx)
 
         reason = None
+        self._settled_reference = None
         self.last_refinement_rejection_reason = None
         if negative_sites:
             self.last_refinement_rejection_reason = "negative_uiso"
@@ -455,16 +495,47 @@ class RefinementMixin:
         elif min_gof_improvement is not None:
             old_gof = gpx_previous["Covariance"]["data"]["Rvals"]["GOF"]
             new_gof = self.gpx["Covariance"]["data"]["Rvals"]["GOF"]
-            improvement = 100 * (old_gof - new_gof) / old_gof if old_gof > 0 else np.nan
-            if (
-                not np.isfinite(improvement)
-                or improvement <= 0
-                or improvement < min_gof_improvement
+
+            def gof_decrease():
+                return 100 * (old_gof - new_gof) / old_gof if old_gof > 0 else np.nan
+
+            def insufficient():
+                return not improvement > 0 or improvement < min_gof_improvement
+
+            improvement = gof_decrease()
+            if not np.isfinite(improvement):
+                improvement = np.nan
+            elif (
+                insufficient()
+                and comparison_gpx is not None
+                and self._uses_lebail(comparison_gpx)
+                and self._uses_lebail(self.gpx)
             ):
+                self._settled_reference = self._settled_rvals(comparison_gpx)
+                self.gpx_saver()
+                if self._settled_reference is not None:
+                    old_gof = self._settled_reference["GOF"]
+                    improvement = gof_decrease()
+            if insufficient():
                 self.last_refinement_rejection_reason = "insufficient_gof_improvement"
+                if np.isnan(improvement):
+                    change = "GoF could not be compared"
+                elif improvement == 0:
+                    change = f"GoF did not change from {old_gof:.4g}"
+                else:
+                    change = (
+                        f"GoF {'decreased' if improvement > 0 else 'increased'} by "
+                        f"{abs(improvement):.3g}%, from {old_gof:.4g} to {new_gof:.4g}"
+                    )
+                if self._settled_reference is not None:
+                    change += " after settling the Le Bail intensities"
                 reason = (
-                    f"insufficient GoF improvement ({improvement:.6g}%; "
-                    f"requires a decrease of at least {min_gof_improvement:g}%)"
+                    f"insufficient GoF improvement ({change}; "
+                    + (
+                        f"a decrease of at least {min_gof_improvement:g}% is required)"
+                        if min_gof_improvement > 0
+                        else "a decrease is required)"
+                    )
                 )
 
         self.last_refinement_accepted = reason is None
@@ -511,6 +582,7 @@ class RefinementMixin:
         plot=DEFAULT,
         min_gof_improvement=DEFAULT,
         log_label="refine",
+        comparison_gpx=None,
     ):
         """Refine, discarding negative Uiso or invalid CW instrument peak widths.
 
@@ -529,7 +601,9 @@ class RefinementMixin:
         Each optimizer attempt appends to ds.rwp_history, even with update_ds
         disabled or when the result is rejected. ds.rwp_attempted_history and
         refinement_status distinguish trial values from retained fits. Use
-        log_label to describe a manually configured refinement step.
+        log_label to describe a manually configured refinement step. The refinement
+        helpers pass comparison_gpx, the project before they freed any parameter,
+        so that Le Bail fits are compared after their intensities have settled.
         """
         min_gof_improvement = resolve_default(
             min_gof_improvement, "refine_min_gof_improvement"
@@ -579,6 +653,7 @@ class RefinementMixin:
                 verbose=verbose,
                 min_gof_improvement=min_gof_improvement,
                 log_label=log_label,
+                comparison_gpx=comparison_gpx,
             )
         )
         if rejection is not None:
@@ -746,13 +821,12 @@ class RefinementMixin:
             self.phases_previous = phases_previous
 
         try:
-            gof_change = (
-                100
-                * (
-                    self.gpx["Covariance"]["data"]["Rvals"]["GOF"]
-                    - self.gpx_previous["Covariance"]["data"]["Rvals"]["GOF"]
-                )
-                / self.gpx_previous["Covariance"]["data"]["Rvals"]["GOF"]
+            current = self.gpx["Covariance"]["data"]["Rvals"]
+            settled = getattr(self, "_settled_reference", None)
+            reference = settled or self.gpx_previous["Covariance"]["data"]["Rvals"]
+            rwp_change, gof_change = (
+                100 * (current[key] - reference[key]) / reference[key]
+                for key in ("Rwp", "GOF")
             )
             if gof_change < -10:
                 gof_symbol = "*"
@@ -760,20 +834,15 @@ class RefinementMixin:
                 gof_symbol = "!"
             else:
                 gof_symbol = ""
-            refinement_str = "Rwp/GoF is now %.3f/%.3f (was %.3f(%.2f%%)/%.3f(%.2f%%%s))" % (
-                self.gpx["Covariance"]["data"]["Rvals"]["Rwp"],
-                self.gpx["Covariance"]["data"]["Rvals"]["GOF"],
-                # self.gpx["Covariance"]["data"]["Rvals"]["Nvars"],
-                self.gpx_previous["Covariance"]["data"]["Rvals"]["Rwp"],
-                100
-                * (
-                    self.gpx["Covariance"]["data"]["Rvals"]["Rwp"]
-                    - self.gpx_previous["Covariance"]["data"]["Rvals"]["Rwp"]
-                )
-                / self.gpx_previous["Covariance"]["data"]["Rvals"]["Rwp"],
-                self.gpx_previous["Covariance"]["data"]["Rvals"]["GOF"],
+            refinement_str = "Rwp/GoF is now %.3f/%.3f (was %.3f(%.2f%%)/%.3f(%.2f%%%s)%s)" % (
+                current["Rwp"],
+                current["GOF"],
+                reference["Rwp"],
+                rwp_change,
+                reference["GOF"],
                 gof_change,
                 gof_symbol,
+                " after settling the Le Bail intensities" if settled else "",
             )
         except Exception:
             refinement_str = "Rwp/GoF is %.3f/%.3f" % (
@@ -1466,6 +1535,7 @@ class RefinementMixin:
             update_previous_phases=False,
             min_gof_improvement=min_gof_improvement,
             log_label="refine_background",
+            comparison_gpx=gpx_before_refinement,
         )
         if not self.last_refinement_accepted:
             return self._restore_rejected_refinement(
@@ -1641,6 +1711,7 @@ class RefinementMixin:
             update_previous_phases=False,
             min_gof_improvement=min_gof_improvement,
             log_label="refine_instrument_parameters",
+            comparison_gpx=gpx_before_refinement,
         )
         if not self.last_refinement_accepted:
             return self._restore_rejected_refinement(
@@ -1994,6 +2065,7 @@ class RefinementMixin:
             update_previous_phases=False,
             min_gof_improvement=min_gof_improvement,
             log_label="refine_sample_parameters",
+            comparison_gpx=gpx_before_refinement,
         )
         if not self.last_refinement_accepted:
             return self._restore_rejected_refinement(
@@ -2092,6 +2164,7 @@ class RefinementMixin:
                 update_previous_phases=False,
                 min_gof_improvement=min_gof_improvement,
                 log_label="set_LeBail:True" if to else "set_LeBail:False",
+                comparison_gpx=gpx_before_refinement,
             )
             if not self.last_refinement_accepted:
                 return self._restore_rejected_refinement(
@@ -2162,7 +2235,12 @@ class RefinementMixin:
 
         history = self.ds[["rwp_history", "rwp_attempted_history"]].copy(deep=True)
         original_rwp = self._project_rwp(self.gpx)
-        best_rwp = original_rwp if np.isfinite(original_rwp) else np.inf
+        settled = (
+            self._settled_rvals(self.gpx) if self._uses_lebail(self.gpx) else None
+        )
+        best_rwp = settled["Rwp"] if settled else original_rwp
+        if not np.isfinite(best_rwp):
+            best_rwp = np.inf
         best = None
         best_scale = None
         best_message = "No lattice scale trial improved Rwp; previous fit retained."
@@ -2182,6 +2260,7 @@ class RefinementMixin:
                     message = self.refine(
                         min_gof_improvement=min_gof_improvement,
                         log_label=label,
+                        comparison_gpx=original["gpx"],
                     )
                     rwp = float(self.ds.rwp_attempted_history.values[-1])
                     reason = self.last_refinement_rejection_reason or ""
@@ -2235,7 +2314,7 @@ class RefinementMixin:
                 history.rwp_history.values[-1] = (
                     np.nan
                     if status == "error"
-                    else best_rwp if np.isfinite(best_rwp) else original_rwp
+                    else best_rwp if best is not None else original_rwp
                 )
                 results.append(
                     {
@@ -2354,6 +2433,7 @@ class RefinementMixin:
                 update_previous_phases=True,
                 min_gof_improvement=min_gof_improvement,
                 log_label="refine_cell_parameters",
+                comparison_gpx=gpx_before_refinement,
             )
         if not self.last_refinement_accepted:
             if scale_trials is not None:
@@ -2579,6 +2659,7 @@ class RefinementMixin:
             update_previous_phases=True,
             min_gof_improvement=min_gof_improvement,
             log_label="refine_strain_broadening",
+            comparison_gpx=gpx_before_refinement,
         )
         if not self.last_refinement_accepted:
             return self._restore_rejected_refinement(
@@ -2764,6 +2845,7 @@ class RefinementMixin:
             update_previous_phases=True,
             min_gof_improvement=min_gof_improvement,
             log_label="refine_size_broadening",
+            comparison_gpx=gpx_before_refinement,
         )
         if not self.last_refinement_accepted:
             return self._restore_rejected_refinement(
@@ -3005,6 +3087,7 @@ class RefinementMixin:
             update_previous_phases=True,
             min_gof_improvement=min_gof_improvement,
             log_label="refine_phase_fractions",
+            comparison_gpx=gpx_before_refinement,
         )
         if not self.last_refinement_accepted:
             return self._restore_rejected_refinement(
@@ -3274,6 +3357,7 @@ class RefinementMixin:
             update_phases=False,
             min_gof_improvement=min_gof_improvement,
             log_label="refine_preferred_orientation",
+            comparison_gpx=gpx_before_refinement,
         )
         if not self.last_refinement_accepted:
             return self._restore_rejected_refinement(
@@ -3446,6 +3530,7 @@ class RefinementMixin:
             update_previous_phases=True,
             min_gof_improvement=min_gof_improvement,
             log_label="refine_site_property",
+            comparison_gpx=gpx_before_refinement,
         )
         if not self.last_refinement_accepted:
             return self._restore_rejected_refinement(
@@ -3555,7 +3640,10 @@ class RefinementMixin:
         )
         self.gpx = module.G2Project(gpxfile=target)
         rejection = self._refine_gpx(
-            previous, min_gof_improvement=minimum, log_label=label
+            previous,
+            min_gof_improvement=minimum,
+            log_label=label,
+            comparison_gpx=previous,
         )
         if rejection:
             return rejection

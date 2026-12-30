@@ -174,3 +174,20 @@ def test_invalid_scales_precede_all_mutations(tmp_path, monkeypatch, scales):
     assert s.gpx.filename.read_bytes() == before
     xr.testing.assert_identical(s.ds, before_ds)
     assert starts == []
+
+
+def test_lebail_scale_trials_compete_with_the_settled_fit(tmp_path, monkeypatch):
+    s, _ = trial_sample(tmp_path, monkeypatch, [])
+    original = s._project_rwp(s.gpx)
+    s.gpx.phases()[0].data["Histograms"] = {"PWDR data.xy": {"LeBail": True}}
+
+    def optimizer(project):
+        trial = project.phases()[0].data["General"]["Cell"][1] != 4.
+        rwp = original + (1 if trial else 2)
+        project.data["Covariance"]["data"]["Rvals"] = {"Rwp": rwp, "GOF": rwp / 6}
+        project.save()
+
+    monkeypatch.setattr(Project, "refine", optimizer)
+    s.refine_cell_parameters(scale_trials=[1.01], plot=False, min_gof_improvement=0.1)
+    assert s.cell_scale_best == 1.01
+    assert s._project_rwp(s.gpx) == original + 1
