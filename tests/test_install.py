@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import sysconfig
 from unittest.mock import Mock
 
 import numpy as np
@@ -40,6 +41,15 @@ def test_install_current_interpreter_and_defaults(installer):
     assert package.kwargs["env"]["PKG_CONFIG_PATH"] == str(pkgconfig) + os.pathsep + "existing"
     assert os.environ["PKG_CONFIG_PATH"] == "existing"
     assert "GSASII.GSASIIscriptable" in verify.args[0][-1]
+
+
+def test_build_tools_come_from_this_environment(installer, monkeypatch):
+    run, _ = installer
+    monkeypatch.setenv("PATH", "/other/env/bin")
+    easyxrd.install_gsas2()
+    path = run.call_args_list[1].kwargs["env"]["PATH"].split(os.pathsep)
+    assert path == [sysconfig.get_path("scripts"), "/other/env/bin"]
+    assert os.environ["PATH"] == "/other/env/bin"
 
 
 def test_upgrade_without_gui(installer):

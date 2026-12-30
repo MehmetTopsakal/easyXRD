@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 
@@ -232,6 +233,11 @@ def install_gsas2(*, upgrade=False, gui=False, ref=GSASII_DEFAULT_REF):
         import numpy as np
 
         env = os.environ.copy()
+        # Likewise put this environment's meson, ninja and compilers first: a kernel
+        # started without activation has another environment's PATH, or none of them.
+        env["PATH"] = os.pathsep.join(
+            filter(None, [sysconfig.get_path("scripts"), env.get("PATH")])
+        )
         numpy_root = Path(np.__file__).resolve().parent
         for core in ("_core", "core"):
             pkgconfig = numpy_root / core / "lib" / "pkgconfig"
